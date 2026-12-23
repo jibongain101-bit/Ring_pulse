@@ -1,0 +1,593 @@
+=== FILE: app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.devtools.ksp")
+}
+android {
+    namespace = "com.ringpulse.emergencyoverride"
+    compileSdk = 35
+    defaultConfig {
+        applicationId = "com.ringpulse.emergencyoverride"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    buildFeatures { compose = true }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.room:room-ktx:2.6.1")
+    ksp("androidx.room:room-compiler:2.6.1")
+    implementation("com.google.android.gms:play-services-ads:23.6.0")
+}
+=== FILE: app/src/main/AndroidManifest.xml ===
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.READ_CONTACTS"/>
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
+    <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+    <uses-permission android:name="android.permission.READ_CALL_LOG"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+    <application android:label="RingPulse" android:theme="@android:style/Theme.Material.NoActionBar">
+        <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-3940256099942544~3347511713"/>
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+        <activity android:name=".EmergencyAlertActivity" android:exported="false" android:showWhenLocked="true" android:turnScreenOn="true" android:excludeFromRecents="true" android:launchMode="singleTop"/>
+        <receiver android:name=".service.PhoneReceiver" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.PHONE_STATE"/></intent-filter>
+        </receiver>
+        <service android:name=".service.CallListener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+        </service>
+    </application>
+</manifest>
+=== FILE: app/src/main/java/com/ringpulse/emergencyoverride/EmergencyAlertActivity.kt ===
+package com.ringpulse.emergencyoverride
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.unit.*
+import com.ringpulse.emergencyoverride.service.Alarm
+import com.ringpulse.emergencyoverride.ui.theme.*
+
+class EmergencyAlertActivity : ComponentActivity() {
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        setContent {
+            RingTheme {
+                val pulse = rememberInfiniteTransition(label = "p").animateFloat(0.8f, 1.2f,
+                    infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "s")
+                Surface(Modifier.fillMaxSize()) {
+                    Column(Modifier.padding(32.dp), Arrangement.SpaceEvenly, Alignment.CenterHorizontally) {
+                        Box(Modifier.size(140.dp).scale(pulse.value).background(Coral, CircleShape))
+                        Text(intent.getStringExtra("name").orEmpty(), fontSize = 32.sp)
+                        Text(intent.getStringExtra("source").orEmpty(), color = Muted)
+                        Button({ Alarm.stop(); finish() }, Modifier.fillMaxWidth().height(64.dp)) { Text("Stop Alarm") }
+                    }
+                }
+            }
+        }
+    }
+}
+=== FILE: app/src/main/java/com/ringpulse/emergencyoverride/MainActivity.kt ===
+package com.ringpulse.emergencyoverride
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.*
+import com.google.android.gms.ads.MobileAds
+import com.ringpulse.emergencyoverride.ui.screens.App
+import com.ringpulse.emergencyoverride.ui.theme.RingTheme
+
+class MainActivity : ComponentActivity() {
+    private var tick by mutableIntStateOf(0)
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        runCatching { MobileAds.initialize(this) }
+        setContent { RingTheme { App(tick) } }
+    }
+    override fun onResume() { super.onResume(); tick++ }
+}
+=== FILE: app/src/main/java/com/ringpulse/emergencyoverride/data/Data.kt ===
+package com.ringpulse.emergencyoverride.data
+
+import android.content.Context
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+
+@Entity data class Vip(@PrimaryKey val name: String, val phone: String = "", val app: String = "All", val active: Boolean = true)
+@Entity data class CallLog(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String, val app: String,
+    val status: String, val isCall: Boolean, val time: Long, val seconds: Long = 0, val bypassed: Boolean = false)
+
+@Dao interface AppDao {
+    @Query("SELECT * FROM Vip ORDER BY name") fun vips(): Flow<List<Vip>>
+    @Query("SELECT * FROM Vip WHERE active = 1") suspend fun activeVips(): List<Vip>
+    @Upsert suspend fun save(v: Vip)
+    @Delete suspend fun delete(v: Vip)
+    @Query("SELECT * FROM CallLog ORDER BY time DESC") fun logs(): Flow<List<CallLog>>
+    @Insert suspend fun add(l: CallLog): Long
+    @Query("UPDATE CallLog SET status = 'Answered', seconds = :s WHERE id = :id") suspend fun answered(id: Long, s: Long)
+    @Query("UPDATE CallLog SET status = :st, seconds = :s WHERE id = :id") suspend fun finish(id: Long, st: String, s: Long)
+    @Query("SELECT COUNT(*) FROM CallLog WHERE name = :n AND isCall = 1 AND status != 'Outgoing' AND (status != 'Missed' OR app = 'Phone') AND time > :since") suspend fun recentCalls(n: String, since: Long): Int
+}
+
+@Database(entities = [Vip::class, CallLog::class], version = 1, exportSchema = false)
+abstract class Db : RoomDatabase() {
+    abstract fun dao(): AppDao
+    companion object {
+        @Volatile private var db: Db? = null
+        fun dao(c: Context) = (db ?: synchronized(this) {
+            db ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "ringpulse.db").build().also { db = it }
+        }).dao()
+    }
+}
+
+fun Context.prefs() = getSharedPreferences("rules", Context.MODE_PRIVATE)
+=== FILE: app/src/main/java/com/ringpulse/emergencyoverride/service/Service.kt ===
+package com.ringpulse.emergencyoverride.service
+
+import android.app.*
+import android.content.*
+import android.media.*
+import android.os.*
+import android.provider.Telephony
+import android.service.notification.*
+import android.telecom.TelecomManager
+import com.ringpulse.emergencyoverride.EmergencyAlertActivity
+import com.ringpulse.emergencyoverride.data.*
+import kotlinx.coroutines.*
+
+object Alarm {
+    private var player: MediaPlayer? = null
+    private var oldVolume = 0
+    private var app: Context? = null
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var oldFilter = 0
+
+    private fun torch(c: Context, on: Boolean) = runCatching {
+        val cm = c.getSystemService(android.hardware.camera2.CameraManager::class.java)
+        val id = cm.cameraIdList.first { cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+        cm.setTorchMode(id, on)
+    }
+
+    private fun blink(c: Context, on: Boolean) {
+        torch(c, on)
+        handler.postDelayed({ blink(c, !on) }, 400)
+    }
+
+    fun start(c: Context) {
+        if (player != null) return
+        val ctx = c.applicationContext
+        val p = ctx.prefs()
+        val audio = ctx.getSystemService(AudioManager::class.java)
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        oldFilter = 0
+        if (nm.isNotificationPolicyAccessGranted) {
+            oldFilter = nm.currentInterruptionFilter
+            nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+        }
+        runCatching {
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            oldVolume = audio.getStreamVolume(AudioManager.STREAM_ALARM)
+            audio.setStreamVolume(AudioManager.STREAM_ALARM, (max * p.getInt("volume", 80) / 100).coerceAtLeast(1), 0)
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            player = MediaPlayer().apply {
+                setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+                setDataSource(ctx, uri); isLooping = true; prepare(); start()
+            }
+            app = ctx
+            if (p.getBoolean("vibrate", true))
+                ctx.getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createWaveform(longArrayOf(0, 600, 400), 0))
+            if (p.getBoolean("flash", true)) blink(ctx, true)
+            val secs = p.getInt("duration", 30)
+            if (secs > 0) handler.postDelayed({ stop() }, secs * 1000L)
+        }.onFailure { player?.release(); player = null }
+    }
+
+    fun stop() {
+        val ctx = app ?: return
+        handler.removeCallbacksAndMessages(null)
+        player?.release(); player = null
+        torch(ctx, false)
+        if (oldFilter != 0) runCatching { ctx.getSystemService(NotificationManager::class.java).setInterruptionFilter(oldFilter) }
+        ctx.getSystemService(Vibrator::class.java).cancel()
+        runCatching { ctx.getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_ALARM, oldVolume, 0) }
+        ctx.getSystemService(NotificationManager::class.java).cancel(1)
+        app = null
+    }
+}
+
+class CallListener : NotificationListenerService() {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private class Active(val id: Long, var since: Long = 0, val outgoing: Boolean = false)
+    private val rang = HashMap<String, Pair<Long, Long>>()
+    private val calls = HashMap<String, Active>()
+    private val seen = HashMap<String, String>()
+
+    private fun appName(pkg: String) = when (pkg) {
+        "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
+        "com.facebook.orca" -> "Messenger"
+        "org.telegram.messenger" -> "Telegram"
+        "com.instagram.android" -> "Instagram"
+        getSystemService(TelecomManager::class.java).defaultDialerPackage -> "Phone"
+        Telephony.Sms.getDefaultSmsPackage(this) -> "SMS"
+        else -> null
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        val source = appName(sbn.packageName) ?: return
+        val phoneHandled = source == "Phone" && checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (phoneHandled) return
+        val n = sbn.notification
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+        val name = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: return
+        val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val low = text.lowercase()
+        val missed = n.category == "missed_call" || "missed" in low || "মিসড" in low
+        val isCall = missed || n.category == Notification.CATEGORY_CALL || "voice call" in low || "video call" in low || "incoming call" in low || "calling" in low
+        val answered = isCall && !missed && (n.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER) || "ongoing" in low)
+        val now = System.currentTimeMillis()
+        val key = sbn.key
+        scope.launch {
+            calls[key]?.let { if (answered && it.since == 0L) { it.since = now; rang.values.removeAll { r -> r.first == it.id }; Alarm.stop() }; if (!missed) return@launch }
+            val signature = "$name|$text"
+            if (seen.put(key, signature) == signature) return@launch
+            val p = prefs()
+            val dao = Db.dao(this@CallListener)
+            val digits = name.filter { it.isDigit() }.takeLast(10)
+            val vip = dao.activeVips().any {
+                (it.app == "All" || it.app == source) && (it.name.equals(name, true) ||
+                    (digits.length == 10 && it.phone.filter(Char::isDigit).endsWith(digits)))
+            }
+            val who = "$source|$name"
+            val earlier = rang[who]?.takeIf { now - it.second < 90_000 }
+            if (answered && earlier != null) {
+                rang.remove(who); calls[key] = Active(earlier.first, now); Alarm.stop(); return@launch
+            }
+            val outgoing = isCall && !missed && earlier == null && (answered || "calling" in low || "ringing…" in low || "ringing..." in low)
+            val ringing = isCall && !missed && !answered && !outgoing
+            val word = p.getString("word", "URGENT").orEmpty()
+            val hit = p.getBoolean("enabled", true) && !answered && (
+                (ringing && vip && p.getBoolean("vip", true)) ||
+                (ringing && p.getBoolean("repeat", true) && dao.recentCalls(name, now - 300_000) >= 1) ||
+                (!isCall && p.getBoolean("code", true) && word.isNotBlank() && text.contains(word, true)))
+            val status = when { missed -> "Missed"; outgoing -> "Outgoing"; answered -> "Answered"; isCall -> "Incoming"; else -> "Message" }
+            val id = dao.add(CallLog(name = name, app = source, status = status, isCall = isCall, time = now, bypassed = hit))
+            if (isCall && !missed) calls[key] = Active(id, if (answered) now else 0, outgoing)
+            if (ringing) rang[who] = id to now
+            if (missed) rang.remove(who)
+            if (hit) alert(name, "$source ${if (isCall) "Call" else "Message"}")
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        val key = sbn.key
+        scope.launch {
+            seen.remove(key)
+            val call = calls.remove(key) ?: return@launch
+            Alarm.stop()
+            if (call.since > 0) Db.dao(this@CallListener).finish(call.id, if (call.outgoing) "Outgoing" else "Answered", (System.currentTimeMillis() - call.since) / 1000)
+        }
+    }
+
+}
+
+    fun Context.alert(name: String, source: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("alert", "Emergency alerts", NotificationManager.IMPORTANCE_HIGH).apply { setSound(null, null) })
+        val i = Intent(this, EmergencyAlertActivity::class.java).putExtra("name", name).putExtra("source", source).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pi = PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        Alarm.start(this)
+        if (android.provider.Settings.canDrawOverlays(this)) runCatching { startActivity(i) }
+        nm.notify(1, Notification.Builder(this, "alert").setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle(name).setContentText("$source • tap to stop").setCategory(Notification.CATEGORY_ALARM)
+            .setContentIntent(pi).setFullScreenIntent(pi, true).build())
+    }
+
+class PhoneReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, intent: Intent) {
+        val state = intent.getStringExtra("state") ?: return
+        val number = intent.getStringExtra("incoming_number")
+        if (c.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        if (state == "OFFHOOK") { Alarm.stop(); return }
+        if (state == "RINGING" && number.isNullOrBlank()) return
+        val result = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val p = c.prefs()
+                val dao = Db.dao(c)
+                val now = System.currentTimeMillis()
+                if (state == "RINGING") {
+                    val digits = number!!.filter(Char::isDigit).takeLast(10)
+                    val match = dao.activeVips().firstOrNull {
+                        (it.app == "All" || it.app == "Phone") && digits.isNotEmpty() && it.phone.filter(Char::isDigit).endsWith(digits)
+                    }
+                    val name = match?.name ?: number
+                    val hit = p.getBoolean("enabled", true) && ((match != null && p.getBoolean("vip", true)) ||
+                        (p.getBoolean("repeat", true) && dao.recentCalls(name, now - 300_000) >= 1))
+                    val id = dao.add(CallLog(name = name, app = "Phone", status = "Incoming", isCall = true, time = now, bypassed = hit))
+                    p.edit().putLong("pending", id).commit()
+                    if (hit) withContext(Dispatchers.Main) { c.alert(name, "Phone Call") }
+                } else {
+                    withContext(Dispatchers.Main) { Alarm.stop() }
+                    delay(1500)
+                    val log = android.provider.CallLog.Calls.CONTENT_URI
+                    c.contentResolver.query(log, arrayOf("number", "type", "duration", "date"), null, null, "date DESC")?.use { q ->
+                        if (!q.moveToFirst() || now - q.getLong(3) > 6 * 3_600_000) return@use
+                        val status = when (q.getInt(1)) { 1 -> "Answered"; 2 -> "Outgoing"; else -> "Missed" }
+                        val secs = q.getLong(2)
+                        val pending = p.getLong("pending", 0)
+                        if (pending != 0L) dao.finish(pending, status, secs)
+                        else if (status == "Outgoing") dao.add(CallLog(name = q.getString(0).orEmpty(), app = "Phone", status = status, isCall = true, time = q.getLong(3), seconds = secs))
+                        p.edit().remove("pending").commit()
+                        Unit
+                    }
+                }
+            } finally { result.finish() }
+        }
+    }
+}
+=== FILE: app/src/main/java/com/ringpulse/emergencyoverride/ui/screens/Screens.kt ===
+package com.ringpulse.emergencyoverride.ui.screens
+
+import android.Manifest
+import android.app.NotificationManager
+import android.content.*
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.ContactsContract
+import android.provider.ContactsContract.CommonDataKinds.Phone
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.google.android.gms.ads.*
+import com.ringpulse.emergencyoverride.data.*
+import com.ringpulse.emergencyoverride.service.Alarm
+import com.ringpulse.emergencyoverride.ui.theme.*
+import com.ringpulse.emergencyoverride.viewmodel.MainViewModel
+
+@Composable fun Panel(content: @Composable ColumnScope.() -> Unit) = Card(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp),
+    CardDefaults.cardColors(containerColor = Surf), border = BorderStroke(1.dp, Line)) { Column(Modifier.padding(16.dp), content = content) }
+
+@Composable fun Toggle(title: String, on: Boolean, change: (Boolean) -> Unit) =
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f)); Switch(on, change)
+    }
+
+@Composable fun Chips(options: List<String>, selected: String, pick: (String) -> Unit) =
+    Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+        options.forEach { FilterChip(it == selected, { pick(it) }, { Text(it) }) }
+    }
+
+fun talk(s: Long) = "${s / 60}m ${s % 60}s"
+
+@Composable fun App(tick: Int, vm: MainViewModel = viewModel()) {
+    var tab by remember { mutableIntStateOf(0) }
+    val vips by vm.vips.collectAsState(emptyList())
+    val logs by vm.logs.collectAsState(emptyList())
+    Scaffold(bottomBar = {
+        Column {
+            AndroidView({ c -> AdView(c).apply {
+                setAdSize(AdSize.BANNER); adUnitId = "ca-app-pub-3940256099942544/6300978111"
+                runCatching { loadAd(AdRequest.Builder().build()) }
+            } }, Modifier.fillMaxWidth().height(50.dp))
+            Spacer(Modifier.height(8.dp))
+            NavigationBar {
+                listOf("🏠" to "Home", "⭐" to "VIPs", "🔔" to "Rules", "🕘" to "History").forEachIndexed { i, t ->
+                    NavigationBarItem(tab == i, { tab = i }, { Text(t.first) }, label = { Text(t.second) })
+                }
+            }
+        }
+    }) { pad ->
+        LazyColumn(Modifier.padding(pad).padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            when (tab) {
+                0 -> item { Home(tick, vips, logs) }
+                1 -> item { Vips(vm, vips, logs) }
+                2 -> item { Rules() }
+                else -> history(logs)
+            }
+        }
+    }
+}
+
+@Composable fun Home(tick: Int, vips: List<Vip>, logs: List<CallLog>) {
+    val c = LocalContext.current
+    val p = c.prefs()
+    var on by remember { mutableStateOf(p.getBoolean("enabled", true)) }
+    var asked by remember { mutableIntStateOf(0) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { asked++ }
+    fun granted(x: String) = c.checkSelfPermission(x) == PackageManager.PERMISSION_GRANTED
+    val nm = c.getSystemService(NotificationManager::class.java)
+    val checks = remember(tick, asked) { listOf(
+        Triple("Notification Access", Settings.Secure.getString(c.contentResolver, "enabled_notification_listeners")?.contains(c.packageName) == true,
+            { c.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }),
+        Triple("DND Access", nm.isNotificationPolicyAccessGranted,
+            { c.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }),
+        Triple("Contacts & Alerts", granted(Manifest.permission.READ_CONTACTS) && nm.areNotificationsEnabled(), {
+            ask.launch(if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.POST_NOTIFICATIONS)
+                else arrayOf(Manifest.permission.READ_CONTACTS)) }),
+        Triple("Lock-screen alert", Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent(), {
+            if (Build.VERSION.SDK_INT >= 34) c.startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:${c.packageName}")))
+        }),
+        Triple("Phone & Call Log", granted(Manifest.permission.READ_PHONE_STATE) && granted(Manifest.permission.READ_CALL_LOG),
+            { ask.launch(arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG)) }),
+        Triple("Display over apps", Settings.canDrawOverlays(c),
+            { c.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${c.packageName}"))) }),
+        Triple("Battery unrestricted", c.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName),
+            { c.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${c.packageName}"))) })) }
+    val today = java.util.Calendar.getInstance().apply { set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0) }.timeInMillis
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("RingPulse", style = MaterialTheme.typography.headlineMedium)
+        Text(if (on && checks[0].second) "● Active" else "● Inactive", color = if (on && checks[0].second) Green else Muted)
+        Panel { Toggle("Silent Override", on) { on = it; p.edit().putBoolean("enabled", it).apply() } }
+        Panel { checks.forEach { (name, ok, fix) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(name, Modifier.weight(1f))
+                if (ok) Text("✓ Ready", color = Green) else TextButton(fix) { Text("Set up") }
+            }
+        } }
+        Panel { Text("VIP Contacts: ${vips.size}\nMissed Today: ${logs.count { it.status == "Missed" && it.time >= today }}\nTalk Time: ${talk(logs.sumOf { it.seconds })}") }
+        logs.firstOrNull { it.bypassed }?.let { Panel { Text("Recent Override"); Text("${it.name} • ${it.app}", color = Coral) } }
+    }
+}
+
+@Composable fun Vips(vm: MainViewModel, vips: List<Vip>, logs: List<CallLog>) {
+    val c = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
+    var app by remember { mutableStateOf("All") }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickContact()) { uri ->
+        if (uri != null) runCatching {
+            c.contentResolver.query(uri, arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME), null, null, null)?.use { q ->
+                if (q.moveToFirst()) {
+                    val phone = c.contentResolver.query(Phone.CONTENT_URI, arrayOf(Phone.NUMBER), "${Phone.CONTACT_ID} = ?", arrayOf(q.getString(0)), null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else "" }.orEmpty()
+                    vm.save(Vip(q.getString(1), phone, app))
+                }
+            }
+        }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) pick.launch(null) }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("Search VIPs") })
+        Chips(listOf("All", "Phone", "WhatsApp", "Messenger", "Telegram"), app) { app = it }
+        Button({ permission.launch(Manifest.permission.READ_CONTACTS) }) { Text("+ Add from Contacts") }
+        OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Name (manual)") })
+        Button({ vm.save(Vip(name.trim(), app = app)); name = "" }, enabled = name.isNotBlank()) { Text("+ Add Manually") }
+        vips.filter { it.name.contains(query, true) }.forEach { v -> Panel {
+            Toggle("${v.name.take(1).uppercase()}  •  ${v.name}", v.active) { vm.save(v.copy(active = it)) }
+            Text("${v.app} • Missed: ${logs.count { it.name.equals(v.name, true) && it.status == "Missed" }}", color = Muted)
+            TextButton({ vm.delete(v) }) { Text("Remove") }
+        } }
+        Text("Recent Callers & Senders")
+        logs.map { it.name }.distinct().filter { n -> vips.none { it.name == n } }.take(8).forEach { n ->
+            TextButton({ vm.save(Vip(n, app = app)) }) { Text("+ $n") }
+        }
+    }
+}
+
+@Composable fun Rules() {
+    val c = LocalContext.current
+    val p = c.prefs()
+    var volume by remember { mutableIntStateOf(p.getInt("volume", 80)) }
+    var duration by remember { mutableIntStateOf(p.getInt("duration", 30)) }
+    var word by remember { mutableStateOf(p.getString("word", "URGENT").orEmpty()) }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        listOf("vip" to "First-Ring VIP Bypass", "repeat" to "Repeated Callers (2+ in 5 min)", "code" to "Secret Code Word", "vibrate" to "Vibration", "flash" to "Flashlight Blink").forEach { (key, title) ->
+            var on by remember { mutableStateOf(p.getBoolean(key, true)) }
+            Panel { Toggle(title, on) { on = it; p.edit().putBoolean(key, it).apply() } }
+        }
+        OutlinedTextField(word, { word = it; p.edit().putString("word", it).apply() }, label = { Text("Code word") })
+        Text("Alarm volume: $volume%")
+        Slider(volume.toFloat(), { volume = it.toInt(); p.edit().putInt("volume", volume).apply() }, valueRange = 10f..100f)
+        val options = linkedMapOf("15s" to 15, "30s" to 30, "1m" to 60, "2m" to 120, "Until Stopped" to 0)
+        Chips(options.keys.toList(), options.entries.first { it.value == duration }.key) { duration = options.getValue(it); p.edit().putInt("duration", duration).apply() }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button({ Alarm.start(c) }) { Text("Test Alarm Volume") }
+            OutlinedButton({ Alarm.stop() }) { Text("Stop") }
+        }
+    }
+}
+
+fun LazyListScope.history(logs: List<CallLog>) {
+    item {
+        var filter by remember { mutableStateOf("All") }
+        val shown = logs.filter { when (filter) { "All" -> true; "Bypassed" -> it.bypassed; "Missed" -> it.status == "Missed"; else -> it.app == filter } }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Chips(listOf("All", "Bypassed", "Missed", "WhatsApp", "Messenger"), filter) { filter = it }
+            Text("Missed: ${shown.count { it.status == "Missed" }} • Talk: ${talk(shown.sumOf { it.seconds })}")
+            shown.take(100).forEach { l -> Panel {
+                Text(l.name)
+                Text("${l.app} • ${l.status}${if (l.bypassed) " • Bypassed" else ""} • ${talk(l.seconds)}", color = Muted)
+                Text(java.text.DateFormat.getDateTimeInstance().format(l.time), color = Muted)
+            } }
+        }
+    }
+}
+=== FILE: app/src/main/java/com/ringpulse/emergencyoverride/ui/theme/Theme.kt ===
+package com.ringpulse.emergencyoverride.ui.theme
+
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+
+val Coral = Color(0xFFE5484D)
+val Green = Color(0xFF30A46C)
+val Surf = Color(0xFF1C1E24)
+val Line = Color(0xFF2A2D35)
+val Muted = Color(0xFF9BA1A6)
+
+@Composable fun RingTheme(content: @Composable () -> Unit) = MaterialTheme(
+    colorScheme = darkColorScheme(primary = Coral, onPrimary = Color.White, background = Color(0xFF121316),
+        surface = Color(0xFF121316), surfaceContainer = Surf, onBackground = Color(0xFFF4F5F7),
+        onSurface = Color(0xFFF4F5F7), onSurfaceVariant = Muted, secondaryContainer = Line),
+    content = content)
+=== FILE: app/src/main/java/com/ringpulse/emergencyoverride/viewmodel/MainViewModel.kt ===
+package com.ringpulse.emergencyoverride.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.*
+import com.ringpulse.emergencyoverride.data.*
+import kotlinx.coroutines.launch
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+    private val dao = Db.dao(app)
+    val vips = dao.vips()
+    val logs = dao.logs()
+    fun save(v: Vip) = viewModelScope.launch { dao.save(v) }
+    fun delete(v: Vip) = viewModelScope.launch { dao.delete(v) }
+}
+=== FILE: build.gradle.kts ===
+plugins {
+    id("com.android.application") version "8.7.3" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+    id("com.google.devtools.ksp") version "2.0.21-1.0.28" apply false
+}
+=== FILE: gradle.properties ===
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx2g
+=== FILE: settings.gradle.kts ===
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "RingPulse"
+include(":app")
